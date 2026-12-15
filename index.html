@@ -194,7 +194,7 @@ const savedWalletsEl = document.getElementById("savedWallets");
 // ---------- version ----------
 // Bump APP_VERSION with each change. The "deployed" time comes from the server's
 // Last-Modified header for this file, so it updates automatically on every deploy.
-const APP_VERSION = "2026.11.26-2 (wallet rows)";
+const APP_VERSION = "2026.12.15-1 (PHP yield)";
 const versionEl = document.getElementById("version");
 versionEl.textContent = `Version ${APP_VERSION}`;
 fetch(location.href, { method: "HEAD", cache: "no-store" })
@@ -206,6 +206,40 @@ fetch(location.href, { method: "HEAD", cache: "no-store" })
     versionEl.textContent = `Version ${APP_VERSION} · deployed ${d.toLocaleString()}`;
   })
   .catch(() => { /* offline or opened from disk; version label alone is fine */ });
+
+// ---------- USD -> PHP rate ----------
+// Fetched once and reused for an hour. Frankfurter first, open.er-api.com as fallback.
+// Resolves to the rate, or null if both fail (PHP amounts are then just hidden).
+let phpRateCache = { at: 0, promise: null };
+
+function getPhpRate() {
+  if (phpRateCache.promise && Date.now() - phpRateCache.at < 3600000) return phpRateCache.promise;
+  phpRateCache.at = Date.now();
+  phpRateCache.promise = (async () => {
+    try {
+      const res = await fetch("https://api.frankfurter.app/latest?from=USD&to=PHP");
+      if (res.ok) {
+        const rate = (await res.json())?.rates?.PHP;
+        if (typeof rate === "number" && rate > 0) return rate;
+      }
+    } catch (e) { /* try fallback */ }
+    try {
+      const res = await fetch("https://open.er-api.com/v6/latest/USD");
+      if (res.ok) {
+        const rate = (await res.json())?.rates?.PHP;
+        if (typeof rate === "number" && rate > 0) return rate;
+      }
+    } catch (e) { /* give up */ }
+    phpRateCache.at = 0; // retry on next call
+    return null;
+  })();
+  return phpRateCache.promise;
+}
+
+function formatPhp(n) {
+  if (n == null || !isFinite(n)) return null;
+  return n.toLocaleString(undefined, { style: "currency", currency: "PHP", maximumFractionDigits: 2 });
+}
 
 // ---------- SOL price ----------
 // Refreshed on page load, whenever the page becomes visible again (switching back
@@ -224,7 +258,9 @@ async function refreshSolPrice() {
     const list = await res.json();
     const sol = Array.isArray(list) ? list.find(t => t.id === SOL_MINT) : null;
     if (!sol || typeof sol.usdPrice !== "number") throw new Error("no price");
-    solPriceValueEl.textContent = sol.usdPrice.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 2 });
+    const rate = await getPhpRate();
+    const usdText = sol.usdPrice.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 2 });
+    solPriceValueEl.textContent = rate ? `${usdText} (≈ ${formatPhp(sol.usdPrice * rate)})` : usdText;
     solPriceTimeEl.textContent = `as of ${new Date().toLocaleTimeString()}`;
   } catch (e) {
     if (solPriceValueEl.textContent === "loading…") solPriceValueEl.textContent = "unavailable";
@@ -748,7 +784,7 @@ function renderToken(entry, side) {
   return `<div class="yield-line"><span>${symbol} fees</span><span>${feeAmount}${usd ? ` <span class="usd">(${usd})</span>` : ""}</span></div>`;
 }
 
-function renderPosition(r) {
+function renderPosition(r, phpRate) {
   if (r.error) {
     return `<div class="position"><div class="head"><span class="pair">Position ${shortAddr(r.pos.address)}</span></div><div class="error-box">${r.error}</div></div>`;
   }
@@ -784,7 +820,7 @@ function renderPosition(r) {
         ${renderToken(r.tokenA, "A")}
         ${renderToken(r.tokenB, "B")}
         ${rewardLines}
-        ${hasUsd ? `<div class="yield-line" style="border-top:1px solid var(--border); margin-top:6px; padding-top:8px;"><span>Est. total</span><span class="value green">${formatUsd(totalUsd)}</span></div>` : ""}
+        ${hasUsd ? `<div class="yield-line" style="border-top:1px solid var(--border); margin-top:6px; padding-top:8px;"><span>Est. total</span><span class="value green">${formatUsd(totalUsd)}</span></div>${phpRate ? `<div class="yield-line" style="padding-top:0;"><span></span><span class="usd">≈ ${formatPhp(totalUsd * phpRate)}</span></div>` : ""}` : ""}
       </div>
     </div>
   </div>`;
@@ -813,7 +849,7 @@ async function run() {
       return;
     }
     setStatus(`Found ${positions.length} position${positions.length === 1 ? "" : "s"}. Loading pool & fee data...`);
-    const enriched = await enrichPositions(positions);
+    const [enriched, phpRate] = await Promise.all([enrichPositions(positions), getPhpRate()]);
 
     let totalUsd = 0, hasUsd = false, inRangeCount = 0;
     enriched.forEach(r => {
@@ -828,10 +864,10 @@ async function run() {
         <div class="summary-grid">
           <div class="stat"><div class="label">Positions</div><div class="value">${enriched.length}</div></div>
           <div class="stat"><div class="label">In range</div><div class="value">${inRangeCount} / ${enriched.length}</div></div>
-          <div class="stat"><div class="label">Est. pending yield</div><div class="value green">${hasUsd ? formatUsd(totalUsd) : "—"}</div></div>
+          <div class="stat"><div class="label">Est. pending yield</div><div class="value green">${hasUsd ? formatUsd(totalUsd) : "—"}</div>${hasUsd && phpRate ? `<div style="color: var(--muted); font-size: 13px; margin-top: 2px;">≈ ${formatPhp(totalUsd * phpRate)}</div>` : ""}</div>
         </div>
       </div>`;
-    positionsEl.innerHTML = enriched.map(renderPosition).join("");
+    positionsEl.innerHTML = enriched.map(r => renderPosition(r, phpRate)).join("");
     setStatus("");
   } catch (e) {
     console.error(e);
